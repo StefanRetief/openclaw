@@ -1,5 +1,8 @@
 // Imessage type declarations define plugin contracts.
-import type { ChannelRuntimeSurface } from "openclaw/plugin-sdk/channel-contract";
+import type {
+  ChannelAccountSnapshot,
+  ChannelRuntimeSurface,
+} from "openclaw/plugin-sdk/channel-contract";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
 import type { RuntimeEnv } from "openclaw/plugin-sdk/runtime-env";
 
@@ -57,4 +60,14 @@ export type MonitorIMessageOpts = {
    * runtime). Threaded through from the gateway via ChannelGatewayAccountContext.
    */
   channelRuntime?: ChannelRuntimeSurface;
+  /**
+   * Status sink for the channel manager. The monitor uses it to report
+   * `connected` on successful watch.subscribe, `lastTransportActivityAt` on
+   * each watch notification or successful approval-reaction poll, and
+   * `connected: false` when the rpc connection closes. Without this, the
+   * gateway channel health monitor cannot detect a wedged inbound socket on
+   * iMessage (other channels like Discord, Matrix, Telegram, WhatsApp all
+   * report these fields and are covered by the same monitor).
+   */
+  setStatus?: (patch: Omit<ChannelAccountSnapshot, "accountId">) => void;
 };
