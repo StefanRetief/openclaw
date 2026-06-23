@@ -70,7 +70,9 @@ export async function startIMessageGatewayAccount(
   const account = ctx.account;
   const cliPath = account.config.cliPath?.trim() || "imsg";
   const dbPath = account.config.dbPath?.trim();
-  ctx.setStatus({
+  const setStatus: (patch: Parameters<typeof ctx.setStatus>[0]) => void = (patch) =>
+    ctx.setStatus({ ...patch, accountId: account.accountId });
+  setStatus({
     accountId: account.accountId,
     cliPath,
     dbPath: dbPath ?? null,
@@ -101,6 +103,7 @@ export async function startIMessageGatewayAccount(
     runtime: ctx.runtime,
     abortSignal: ctx.abortSignal,
     channelRuntime: ctx.channelRuntime,
+    setStatus: (patch) => setStatus({ ...patch, accountId: account.accountId }),
   });
 }
 

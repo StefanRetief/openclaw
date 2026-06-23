@@ -23,6 +23,10 @@ import {
   upsertChannelPairingRequest,
 } from "openclaw/plugin-sdk/conversation-runtime";
 import { recordInboundSession } from "openclaw/plugin-sdk/conversation-runtime";
+import {
+  createConnectedChannelStatusPatch,
+  createTransportActivityStatusPatch,
+} from "openclaw/plugin-sdk/gateway-runtime";
 import { normalizeScpRemoteHost } from "openclaw/plugin-sdk/host-runtime";
 import { isInboundPathAllowed, kindFromMime } from "openclaw/plugin-sdk/media-runtime";
 import { DEFAULT_GROUP_HISTORY_LIMIT, type HistoryEntry } from "openclaw/plugin-sdk/reply-history";
@@ -113,6 +117,12 @@ const WATCH_SUBSCRIBE_MAX_ATTEMPTS = 3;
 const WATCH_SUBSCRIBE_RETRY_DELAY_MS = 1_000;
 const APPROVAL_REACTION_POLL_INTERVAL_MS = 2_000;
 const APPROVAL_REACTION_DISCOVERY_INTERVAL_MS = 60_000;
+// Throttle transport-activity status patches so the channel manager isn't
+// touched on every 2 s approval-reaction poll. Matches Discord's monitor
+// (DISCORD_GATEWAY_TRANSPORT_ACTIVITY_STATUS_MIN_INTERVAL_MS) which uses the
+// same 30 s floor — enough to keep `lastTransportActivityAt` fresh for the
+// gateway health monitor without churning status persistence.
+const IMESSAGE_TRANSPORT_ACTIVITY_STATUS_MIN_INTERVAL_MS = 30_000;
 const IMESSAGE_TYPING_KEEPALIVE_INTERVAL_MS = 8_000;
 const IMESSAGE_TYPING_KEEPALIVE_MAX_DURATION_MS = 10 * 60_000;
 const IMESSAGE_SPLIT_SEND_COMPAT_DEBOUNCE_MS = 7_000;
@@ -1466,6 +1476,25 @@ export async function monitorIMessageProvider(opts: MonitorIMessageOpts = {}): P
     return;
   }
   const abort = opts.abortSignal;
+  // Throttled transport-activity reporter. The 2 s approval-reaction poll is a
+  // natural keepalive that proves the imsg rpc connection is alive, but we
+  // don't need to write status that often — 30 s matches the floor Discord
+  // uses and is well under the gateway health-monitor's default 30 min stale
+  // threshold (gateway.channelStaleEventThresholdMinutes).
+  let lastTransportActivityStatusAt: number | undefined;
+  const reportTransportActivity = (at: number = Date.now()): void => {
+    if (!opts.setStatus) {
+      return;
+    }
+    if (
+      lastTransportActivityStatusAt !== undefined &&
+      at - lastTransportActivityStatusAt < IMESSAGE_TRANSPORT_ACTIVITY_STATUS_MIN_INTERVAL_MS
+    ) {
+      return;
+    }
+    lastTransportActivityStatusAt = at;
+    opts.setStatus(createTransportActivityStatusPatch(at));
+  };
   const createWatchClient = async () =>
     await createIMessageRpcClient({
       cliPath,
@@ -1473,6 +1502,7 @@ export async function monitorIMessageProvider(opts: MonitorIMessageOpts = {}): P
       runtime,
       onNotification: (msg) => {
         if (msg.method === "message") {
+          reportTransportActivity();
           void handleMessage(msg.params).catch((err: unknown) => {
             runtime.error?.(`imessage: handler failed: ${String(err)}`);
           });
@@ -1530,6 +1560,15 @@ export async function monitorIMessageProvider(opts: MonitorIMessageOpts = {}): P
       client = attemptClient;
       detachAbortHandler = attemptDetachAbortHandler;
       keepAttemptClient = true;
+      // Tell the channel manager we have a healthy inbound socket. Required
+      // for the gateway channel health monitor's `stale-socket` branch to be
+      // reachable on iMessage; without this the health monitor cannot detect
+      // a wedged watcher (every other channel reports these fields).
+      if (opts.setStatus) {
+        const at = Date.now();
+        opts.setStatus(createConnectedChannelStatusPatch(at));
+        lastTransportActivityStatusAt = at;
+      }
       break;
     } catch (err) {
       if (abort?.aborted) {
@@ -1629,6 +1668,11 @@ export async function monitorIMessageProvider(opts: MonitorIMessageOpts = {}): P
         allowRecentChatDiscovery,
         logVerboseMessage: logVerbose,
       });
+      // Successful poll == rpc round-trip == proof the imsg watch transport
+      // is alive. Drives the gateway health monitor's stale-socket detection
+      // even when Stefan isn't actively texting (notifications would also
+      // trigger this in onNotification).
+      reportTransportActivity();
     } catch (err) {
       logVerbose(`imessage: approval reaction poll failed: ${String(err)}`);
     } finally {
@@ -1695,5 +1739,9 @@ export async function monitorIMessageProvider(opts: MonitorIMessageOpts = {}): P
     approvalContextLease?.dispose();
     detachAbortHandler();
     await activeClient.stop();
+    // Notify the channel manager the rpc transport is no longer alive so
+    // health snapshots reflect reality and the manager can decide whether to
+    // restart (e.g. via channel auto-restart or the gateway health monitor).
+    opts.setStatus?.({ connected: false });
   }
 }
